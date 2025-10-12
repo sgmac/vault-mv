@@ -1,13 +1,17 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
-	"github.com/hashicorp/vault/api"
+	"github.com/hashicorp/vault-client-go"
+	"github.com/hashicorp/vault-client-go/schema"
 	"github.com/sirupsen/logrus"
 )
 
@@ -17,7 +21,6 @@ Options:
 `
 
 func main() {
-
 	var sourcePath, destPath string
 	var preserveData bool
 
@@ -35,79 +38,84 @@ func main() {
 	sourcePath = flag.Args()[0]
 	destPath = flag.Args()[1]
 
-	config := api.DefaultConfig()
-	vaultClient, err := api.NewClient(config)
+	ctx := context.Background()
+
+	client, err := vault.New(
+		vault.WithEnvironment(),
+		vault.WithRequestTimeout(30*time.Second),
+	)
 	if err != nil {
-		logrus.Println(err)
-		os.Exit(1)
+		log.Fatalf("Unable to initialize Vault client: %v", err)
 	}
 
-	logical := vaultClient.Logical()
-	secret, err := logical.List(sourcePath)
+	// We assume KVv2. The path for list is the "folder".
+	// The old code was ambiguous about KV version.
+	_, err = client.Secrets.KvV2List(ctx, sourcePath)
 	if err != nil {
-		logrus.Fatal(err)
-	}
-
-	if secret == nil {
-		secret, err := logical.Read(sourcePath)
-		if err != nil {
-			log.Fatal(err)
+		// If listing fails, it might be a single secret. Let's try reading it.
+		// A 404 on a list operation can mean it's a secret, not a directory.
+		secret, readErr := client.Secrets.KvV2Read(ctx, sourcePath)
+		if readErr != nil {
+			logrus.Fatalf("Source path is not a directory or a secret: %v, %v", err, readErr)
 		}
 
-		if !preserveData {
-			_, err := logical.Delete(sourcePath)
-			if err != nil {
-				log.Fatal(err)
-			}
-		}
-
-		// If the sourePath does not exist this returns a <nil> secret
-		// and it would cause a panic due nil pointer dereference.
 		if secret != nil {
-			secret, err = logical.Write(destPath, secret.Data)
-			if err != nil {
-				log.Fatal(err)
+			// It is a single secret. Move it.
+			fmt.Printf("%s %s to %s\n", map[bool]string{true: "Copying", false: "Moving"}[preserveData], sourcePath, destPath)
+			_, writeErr := client.Secrets.KvV2Write(ctx, destPath, schema.KvV2WriteRequest{Data: secret.Data.Data})
+			if writeErr != nil {
+				log.Fatalf("Failed to write to destination %s: %v", destPath, writeErr)
+			}
+			if !preserveData {
+				_, delErr := client.Secrets.KvV2Delete(ctx, sourcePath)
+				if delErr != nil {
+					log.Fatalf("Failed to delete source %s: %v", sourcePath, delErr)
+				}
 			}
 		}
 		os.Exit(0)
 	}
 
-	walkVaultPath(sourcePath, destPath, preserveData, logical)
+	// It's a directory, walk it.
+	walkVaultPath(ctx, client, sourcePath, destPath, preserveData)
 }
 
-func walkVaultPath(vaultPath, destPath string, preserveDataSource bool, logical *api.Logical) {
-	secret, _ := logical.List(vaultPath)
-	if secret == nil {
-
-		switch preserveDataSource {
-		case false:
-			fmt.Printf("moving %s to %s\n", vaultPath, destPath)
-		default:
-			fmt.Printf("copying %s to %s\n", vaultPath, destPath)
-		}
-		secret, err := logical.Read(vaultPath)
-		if err != nil {
-			logrus.Fatal(err)
-		}
-
-		secret, err = logical.Write(destPath, secret.Data)
-		if err != nil {
-			logrus.Fatal(err)
-		}
-
-		if !preserveDataSource {
-			_, err := logical.Delete(vaultPath)
-			if err != nil {
-				log.Fatal(err)
-			}
-		}
+func walkVaultPath(ctx context.Context, client *vault.Client, source, dest string, preserveData bool) {
+	listResp, err := client.Secrets.KvV2List(ctx, source)
+	if err != nil {
+		logrus.Errorf("Failed to list secrets at %s: %v", source, err)
 		return
 	}
 
-	n := secret.Data["keys"]
-	for _, key := range n.([]interface{}) {
-		newPath := filepath.Join(vaultPath, key.(string))
-		dPath := filepath.Join(destPath, key.(string))
-		walkVaultPath(newPath, dPath, preserveDataSource, logical)
+	for _, key := range listResp.Data.Keys {
+		sourceKeyPath := filepath.Join(source, key)
+		destKeyPath := filepath.Join(dest, key)
+
+		if strings.HasSuffix(key, "/") {
+			// It's a subdirectory, recurse
+			walkVaultPath(ctx, client, sourceKeyPath, destKeyPath, preserveData)
+		} else {
+			// It's a secret, move it
+			secret, readErr := client.Secrets.KvV2Read(ctx, sourceKeyPath)
+			if readErr != nil {
+				logrus.Errorf("Failed to read secret at %s: %v", sourceKeyPath, readErr)
+				continue
+			}
+
+			if secret != nil {
+				fmt.Printf("%s %s to %s\n", map[bool]string{true: "Copying", false: "Moving"}[preserveData], sourceKeyPath, destKeyPath)
+				_, writeErr := client.Secrets.KvV2Write(ctx, destKeyPath, schema.KvV2WriteRequest{Data: secret.Data.Data})
+				if writeErr != nil {
+					logrus.Errorf("Failed to write to destination %s: %v", destKeyPath, writeErr)
+					continue
+				}
+				if !preserveData {
+					_, delErr := client.Secrets.KvV2Delete(ctx, sourceKeyPath)
+					if delErr != nil {
+						logrus.Errorf("Failed to delete source %s: %v", sourceKeyPath, delErr)
+					}
+				}
+			}
+		}
 	}
 }
